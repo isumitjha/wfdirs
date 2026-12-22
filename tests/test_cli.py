@@ -856,3 +856,119 @@ def test_check_for_github_annotates_escaped_and_up_to_the_limit(repo, capsys):
 
 def test_annotation_messages_cannot_start_a_new_command():
     assert cli.escape("a\r\n::error::b %") == "a%0D%0A::error::b %25"
+
+
+INC = ".github/workflows-include"
+SETUP = (
+    "- uses: actions/checkout@v4\n"
+    "  with:\n"
+    "    persist-credentials: false\n"
+    "\n"
+    "- uses: astral-sh/setup-uv@v7\n"
+)
+TESTS = """\
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      # wfdirs: include setup.yml
+      - run: make test
+"""
+
+
+def test_include_comments_insert_shared_lines(repo, capsys):
+    put(repo, f"{INC}/setup.yml", SETUP)
+    put(repo, f"{SRC}/ci/test.yml", TESTS)
+    assert wfdirs(capsys, "build")[0] == 0
+    assert body(repo / OUT / "ci--test.yml").decode() == TESTS.replace(
+        "      # wfdirs: include setup.yml\n",
+        "      # wfdirs: include setup.yml\n"
+        "      - uses: actions/checkout@v4\n"
+        "        with:\n"
+        "          persist-credentials: false\n"
+        "\n"
+        "      - uses: astral-sh/setup-uv@v7\n",
+    )
+    assert wfdirs(capsys, "check")[0] == 0
+
+
+def test_included_lines_follow_the_source(repo, capsys):
+    put(repo, f"{SRC}/shared/build.yml", CALLED)
+    put(
+        repo,
+        f"{INC}/jobs.yml",
+        "\ufeffbuild:\r\n  uses: ./.github/workflows-src/shared/build.yml\r\n",
+    )
+    put(repo, f"{SRC}/release.yml", b"jobs:\r\n  # wfdirs: include jobs.yml  \r\n")
+    assert wfdirs(capsys, "build")[0] == 0
+    assert body(repo / OUT / "release.yml") == (
+        b"jobs:\r\n"
+        b"  # wfdirs: include jobs.yml  \r\n"
+        b"  build:\r\n"
+        b"    uses: ./.github/workflows/shared--build.yml\r\n"
+    )
+
+
+def test_an_include_comment_in_a_script_is_text(repo, capsys):
+    put(repo, f"{INC}/setup.yml", SETUP)
+    source = "jobs:\n  a:\n    steps:\n      - run: |\n          # wfdirs: include setup.yml\n"
+    put(repo, f"{SRC}/a.yml", source)
+    assert wfdirs(capsys, "build")[0] == 0
+    assert body(repo / OUT / "a.yml") == source.encode()
+
+
+def test_an_empty_include_inserts_nothing(repo, capsys):
+    put(repo, f"{INC}/nothing.yml", "")
+    put(repo, f"{SRC}/a.yml", "jobs:\n  # wfdirs: include nothing.yml\n")
+    assert wfdirs(capsys, "build")[0] == 0
+    assert body(repo / OUT / "a.yml") == b"jobs:\n  # wfdirs: include nothing.yml\n"
+
+
+@pytest.mark.parametrize(
+    ("path", "where", "message"),
+    [
+        ("missing.yml", f"{SRC}/a.yml:2", f"{INC}/missing.yml does not exist"),
+        (
+            "../workflows-src/a.yml",
+            f"{SRC}/a.yml:2",
+            f"../workflows-src/a.yml points outside {INC}",
+        ),
+        ("nested.yml", f"{INC}/nested.yml:1", "an included file cannot include another one"),
+        ("broken.yml", f"{INC}/broken.yml:2", "./.github/workflows-src/gone.yml has no source"),
+    ],
+)
+def test_include_problems_stop_the_build(repo, capsys, path, where, message):
+    put(repo, f"{INC}/nested.yml", "# wfdirs: include setup.yml\n")
+    put(repo, f"{INC}/broken.yml", "call:\n  uses: ./.github/workflows-src/gone.yml\n")
+    put(repo, f"{SRC}/a.yml", f"jobs:\n  # wfdirs: include {path}\n")
+    code, out, _ = wfdirs(capsys, "check")
+    assert code == 1
+    assert f"{where}: {message}" in out
+    assert wfdirs(capsys, "build")[0] == 2
+    assert not (repo / OUT).exists()
+
+
+def test_changing_an_include_puts_every_user_out_of_date(repo, capsys):
+    put(repo, f"{INC}/setup.yml", SETUP)
+    put(repo, f"{SRC}/ci/test.yml", TESTS)
+    put(repo, f"{SRC}/ci/lint.yml", TESTS)
+    put(repo, f"{SRC}/other.yml", "on: push\n")
+    wfdirs(capsys, "build")
+    put(repo, f"{INC}/setup.yml", SETUP.replace("v7", "v8"))
+    code, out, _ = wfdirs(capsys, "check")
+    assert code == 1
+    assert [line.split(":")[0] for line in out.splitlines()[:-1]] == [
+        f"{OUT}/ci--lint.yml",
+        f"{OUT}/ci--test.yml",
+    ]
+
+
+def test_a_symlink_among_the_includes_is_refused(repo, capsys, tmp_path_factory):
+    outside = tmp_path_factory.mktemp("outside") / "setup.yml"
+    outside.write_text(SETUP)
+    (repo / INC).mkdir(parents=True)
+    (repo / INC / "setup.yml").symlink_to(outside)
+    put(repo, f"{SRC}/a.yml", "jobs:\n  # wfdirs: include setup.yml\n")
+    code, _, err = wfdirs(capsys, "build")
+    assert code == 2
+    assert f"{INC}/setup.yml is a symbolic link" in err
