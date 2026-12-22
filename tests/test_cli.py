@@ -827,3 +827,32 @@ def test_an_unexpected_error_exits_two(repo, capsys, monkeypatch):
     code, _, err = wfdirs(capsys, "check")
     assert code == 2
     assert "RuntimeError: bug" in err
+
+
+def test_check_for_github_annotates_escaped_and_up_to_the_limit(repo, capsys):
+    for number in range(11):
+        put(repo, f"{SRC}/w{number:02}.yml", "on: push\n")
+    put(repo, f"{SRC}/a,b%c:d.yml", "on: push\n")
+    put(repo, f"{SRC}/x.yml", "jobs:\n  a:\n    uses:\n      ./.github/workflows-src/w00.yml\n")
+    code, out, err = wfdirs(capsys, "check", "--github")
+    assert (code, err) == (1, "")
+    lines = out.splitlines()
+    assert lines[0] == (
+        f"::warning file={SRC}/x.yml,line=4,title=wfdirs::not rewritten: this looks like a "
+        "reference, but not like a uses: key"
+    )
+    errors = [line for line in lines if line.startswith("::error ")]
+    assert len(errors) == 10
+    assert errors[0] == (
+        f"::error file={OUT}/a%2Cb%25c%3Ad.yml,title=wfdirs::missing; run wfdirs build"
+    )
+    assert lines[-4:] == [
+        f"{OUT}/w09.yml: missing; run wfdirs build",
+        f"{OUT}/w10.yml: missing; run wfdirs build",
+        f"{OUT}/x.yml: missing; run wfdirs build",
+        "wfdirs: 13 problems found",
+    ]
+
+
+def test_annotation_messages_cannot_start_a_new_command():
+    assert cli.escape("a\r\n::error::b %") == "a%0D%0A::error::b %25"

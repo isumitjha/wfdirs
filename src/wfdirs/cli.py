@@ -268,6 +268,7 @@ def looks_like_reference(line: str) -> bool:
 
 Resolve = Callable[[str], str | None]
 EDITED = "edited by hand"
+ANNOTATIONS = 10  # GitHub shows 10 error and 10 warning annotations for each step
 IN_TEXT = "not rewritten: this looks like a reference, but is part of a text value"
 NOT_A_KEY = "not rewritten: this looks like a reference, but not like a uses: key"
 
@@ -498,12 +499,37 @@ def build(root: Path, args: argparse.Namespace) -> int:
     return 0
 
 
+def escape(value: str, property: bool = False) -> str:
+    """`value` for a workflow command: as its message, or as a property such as file=."""
+    value = value.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+    return value.replace(":", "%3A").replace(",", "%2C") if property else value
+
+
+def annotations(kind: str, findings: list[Finding], root: Path) -> list[str]:
+    """Findings as GitHub annotations on their files; past the number GitHub shows for a step,
+    as plain lines."""
+    prefix = "" if (top := Path(os.path.relpath(root)).as_posix()) == "." else f"{top}/"
+    lines = []
+    for index, finding in enumerate(findings):
+        if index < ANNOTATIONS:
+            where = f"file={escape(prefix + finding.path, True)}"
+            where += f",line={finding.line}" if finding.line else ""
+            lines.append(f"::{kind} {where},title=wfdirs::{escape(finding.message)}")
+        else:
+            lines.append(f"{kind}: {finding}" if kind == "warning" else str(finding))
+    return lines
+
+
 def check(root: Path, args: argparse.Namespace) -> int:
     result = plan(read_sources(root), read_separator(root), read_outputs(root))
-    report([f"warning: {w}" for w in result.warnings], error=True)
     found = result.problems + result.findings
+    if args.github:  # workflow commands are read from standard output
+        report(annotations("warning", result.warnings, root))
+    else:
+        report([f"warning: {w}" for w in result.warnings], error=True)
     if found:
-        report([*map(str, found), f"wfdirs: {len(found)} problem{'s' * (len(found) > 1)} found"])
+        listed = annotations("error", found, root) if args.github else [*map(str, found)]
+        report([*listed, f"wfdirs: {len(found)} problem{'s' * (len(found) > 1)} found"])
         return 1
     print(f"wfdirs: {len(result.outputs)} workflows up to date")
     return 0
@@ -671,7 +697,7 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="overwrite or remove generated files that were edited by hand",
     )
-    commands.add_parser(
+    checker = commands.add_parser(
         "check",
         parents=[common],
         help=f"fail when {OUTPUT} is not what build would write",
@@ -679,6 +705,11 @@ def main(argv: list[str] | None = None) -> int:
         "edited by hand or left without a source, when two sources compile to one file, or when "
         "a reference cannot be resolved. Changes nothing.",
         epilog=EXIT_STATUS,
+    )
+    checker.add_argument(
+        "--github",
+        action="store_true",
+        help="for GitHub Actions: show each problem as an annotation on its file",
     )
     adopter = commands.add_parser(
         "adopt",

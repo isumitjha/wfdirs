@@ -4,6 +4,11 @@ Notable changes to this project. The format follows [Keep a Changelog](https://k
 
 ## [Unreleased]
 
+### Added
+
+- A GitHub Action that runs `wfdirs check` and shows each problem as an annotation on its file and line. It installs nothing, uses no other action and needs no token.
+- `wfdirs check --github` prints problems and warnings as GitHub annotations.
+
 ## [0.1.0]
 
 ### Added
