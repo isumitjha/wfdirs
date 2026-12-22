@@ -1,0 +1,8 @@
+- id: wfdirs-check
+  name: wfdirs check
+  description: Fail when the generated workflows in .github/workflows do not match .github/workflows-src
+  entry: wfdirs check
+  language: python
+  pass_filenames: false
+  # Deleting a source must be checked too, and pre-commit passes no deleted files.
+  always_run: true
