@@ -1,0 +1,7 @@
+name: Deploy API
+
+on: workflow_dispatch
+
+jobs:
+  build:
+    uses: ./.github/workflows-src/shared/build.yml

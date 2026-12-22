@@ -105,11 +105,36 @@ repos:
 
 The hook runs `wfdirs check` on every commit, not only on commits that change a workflow, since pre-commit passes no deleted files and a deleted source must still be noticed. It takes a fraction of a second. It needs Python 3.13 or later; if your default `python3` is older, add `language_version: python3.13` to the hook.
 
-### CI
+### GitHub Action
+
+```yaml
+name: Workflows
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  wfdirs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: isumitjha/wfdirs@<commit-sha>
+```
+
+Replace `<commit-sha>` with the full commit SHA of the release you reviewed, as for any third-party action: a tag can be moved to other code, a commit cannot.
+
+The action runs `wfdirs check` and shows each problem as an annotation on its file and line, in the pull request's changed files, up to the 10 that GitHub shows for a step; the log lists the rest. The step fails as `wfdirs check` does, with 1 for a problem and 2 for an error. It runs with Python 3.13 or later from `PATH` or from the runner's tool cache, which has it on GitHub-hosted Linux and macOS runners, installs nothing, uses no other action and needs no token. Its one input, `root`, is the repository's top folder relative to the workspace, `.` by default.
+
+Without the action, run the command in any step; `--github` gives the same annotations:
 
 ```yaml
 - uses: astral-sh/setup-uv@<commit-sha>
-- run: uvx --from git+https://github.com/isumitjha/wfdirs@v0.1.0 wfdirs check
+- run: uvx --from git+https://github.com/isumitjha/wfdirs@<commit-sha> wfdirs check --github
 ```
 
 ### Adopting an existing repository
@@ -170,11 +195,10 @@ uv run ruff check . && uv run ruff format --check . && uv run ty check
 uv run pytest
 ```
 
-The tests run offline, in temporary folders. See [CONTRIBUTING.md](CONTRIBUTING.md) and [CHANGELOG.md](CHANGELOG.md).
+The tests run offline, in temporary folders. The action's scripts run with bash against a stand-in runner environment, and the `Action` workflow runs the action itself on Linux and macOS. See [CONTRIBUTING.md](CONTRIBUTING.md) and [CHANGELOG.md](CHANGELOG.md).
 
 ## Roadmap
 
-- A GitHub Action that runs `wfdirs check` and annotates each problem in the pull request
 - Include files for steps that several workflows share
 - Mark generated files so that pull request diffs collapse them
 
