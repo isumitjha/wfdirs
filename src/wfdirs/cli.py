@@ -19,6 +19,7 @@ SOURCES = ".github/workflows-src"
 INCLUDES = ".github/workflows-include"
 OUTPUT = ".github/workflows"
 CONFIG = "wfdirs.toml"
+ATTRIBUTES = ".gitattributes"
 DEFAULT_SEPARATOR = "--"
 EXTENSIONS = (".yml", ".yaml")
 BOM = "\ufeff"
@@ -135,32 +136,36 @@ def read_sources(root: Path, required: bool = True, folder: str = SOURCES) -> di
     return found
 
 
-def read_separator(root: Path) -> str:
+def read_config(root: Path) -> tuple[str, bool]:
+    """The separator, and whether to mark generated files for pull request diffs."""
     path = root / SOURCES / CONFIG
     if not path.is_file():
-        return DEFAULT_SEPARATOR
+        return DEFAULT_SEPARATOR, True
     try:
         config = tomllib.loads(read(path).decode())
     except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
         raise Failure(f"{SOURCES}/{CONFIG}: {exc}") from None
-    if unknown := sorted(set(config) - {"separator"}):
+    if unknown := sorted(set(config) - {"separator", "mark_generated"}):
         raise Failure(f"{SOURCES}/{CONFIG}: unknown setting {unknown[0]}")
     separator = config.get("separator", DEFAULT_SEPARATOR)
     if not isinstance(separator, str) or not re.fullmatch(r"[-_.]+", separator):
         raise Failure(f"{SOURCES}/{CONFIG}: separator must be made of -, _ and . only")
-    return separator
+    mark = config.get("mark_generated", True)
+    if not isinstance(mark, bool):
+        raise Failure(f"{SOURCES}/{CONFIG}: mark_generated must be true or false")
+    return separator, mark
 
 
 def read_outputs(root: Path) -> dict[str, bytes | None]:
-    """Entries in .github/workflows named *.yml or *.yaml, in any case; None for links and
-    anything else that is not a file."""
+    """Entries in .github/workflows named *.yml or *.yaml, in any case, and .gitattributes; None
+    for links and anything else that is not a file."""
     folder = directory(root, OUTPUT)
     if folder is None:
         return {}
     found: dict[str, bytes | None] = {}
     with os.scandir(folder) as entries:
         for entry in entries:
-            if entry.name.lower().endswith(EXTENSIONS):
+            if entry.name.lower().endswith(EXTENSIONS) or entry.name == ATTRIBUTES:
                 regular = entry.is_file(follow_symlinks=False)
                 found[entry.name] = read(Path(entry.path)) if regular else None
     return found
@@ -353,6 +358,29 @@ def decode(data: bytes, shown: str) -> str:
     return text
 
 
+def generated_file(origin: str, body: str, bom: str = "") -> bytes:
+    """`body` under the header that names where it comes from and records its hash."""
+    first = body.find("\n")
+    newline = "\r\n" if first > 0 and body[first - 1] == "\r" else "\n"
+    header = (
+        f"{MARKER}{origin}. Edit the source, then run wfdirs build.{newline}"
+        f"# wfdirs-sha256: {digest(body.encode())}{newline}"
+    )
+    return (bom + header + body).encode()
+
+
+def attributes(names: list[str]) -> bytes:
+    """.github/workflows/.gitattributes, which marks the generated workflows, so that GitHub
+    collapses them in pull request diffs and leaves them out of the language statistics."""
+    # Each pattern matches one file in this folder: glob characters are escaped, and a space,
+    # which would end the pattern, is written as a class.
+    lines = []
+    for name in names:
+        escaped = re.sub(r"[\\*?\[]", r"\\\g<0>", name).replace(" ", "[[:space:]]")
+        lines.append(f"/{escaped} linguist-generated\n")
+    return generated_file(SOURCES, "".join(lines))
+
+
 def compile_workflow(
     rel: str, data: bytes, resolve: Resolve, include: Include | None = None
 ) -> tuple[bytes, list[Finding], list[Finding]]:
@@ -361,15 +389,9 @@ def compile_workflow(
     text = decode(data, f"{SOURCES}/{rel}")
     bom = BOM if text.startswith(BOM) else ""
     body, problems, warnings = rewrite(text.removeprefix(BOM), resolve, include)
-    first = body.find("\n")
-    newline = "\r\n" if first > 0 and body[first - 1] == "\r" else "\n"
-    header = (
-        f"{MARKER}{SOURCES}/{rel}. Edit the source, then run wfdirs build.{newline}"
-        f"# wfdirs-sha256: {digest(body.encode())}{newline}"
-    )
     where = f"{SOURCES}/{rel}"
     return (
-        (bom + header + body).encode(),
+        generated_file(where, body, bom),
         [Finding(where, message, number) for number, message in problems],
         [Finding(where, message, number) for number, message in warnings],
     )
@@ -391,6 +413,7 @@ def plan(
     separator: str,
     existing: dict[str, bytes | None],
     includes: dict[str, bytes] | None = None,
+    mark: bool = True,
 ) -> Plan:
     """What `build` has to change so that .github/workflows matches the sources and the files
     they include."""
@@ -460,6 +483,7 @@ def plan(
         included[path] = [line.removesuffix("\r") for line in lines]
         return included[path]
 
+    expected: dict[str, tuple[bytes, str]] = {}  # name: content, where it comes from
     for name, rel in sorted(result.outputs.items()):
         content, problems, warnings = compile_workflow(rel, sources[rel], resolve, include)
         result.problems += problems
@@ -472,7 +496,19 @@ def plan(
                     f"{SOURCES}/{rel} compiles to it, but it {what}; remove it or rename the source",
                 )
             )
-            continue
+        else:
+            expected[name] = content, f"{SOURCES}/{rel}"
+    if mark and result.outputs:
+        if ATTRIBUTES in existing and ATTRIBUTES not in generated:
+            result.warnings.append(
+                Finding(
+                    f"{OUTPUT}/{ATTRIBUTES}",
+                    "was not generated by wfdirs, so the generated workflows are not marked in it",
+                )
+            )
+        else:
+            expected[ATTRIBUTES] = attributes(sorted(result.outputs)), SOURCES
+    for name, (content, origin) in expected.items():
         if existing.get(name) == content:
             continue
         if name not in generated:
@@ -483,14 +519,14 @@ def plan(
         if recorded == digest(body) or body == content.split(b"\n", 2)[2]:
             result.write[name] = content
             result.findings.append(
-                Finding(f"{OUTPUT}/{name}", f"out of date with {SOURCES}/{rel}; run wfdirs build")
+                Finding(f"{OUTPUT}/{name}", f"out of date with {origin}; run wfdirs build")
             )
         else:
             result.edited[name] = content
             result.findings.append(
-                Finding(f"{OUTPUT}/{name}", f"{EDITED}; make the change in {SOURCES}/{rel} instead")
+                Finding(f"{OUTPUT}/{name}", f"{EDITED}; make the change in {origin} instead")
             )
-    for name in sorted(generated.keys() - result.outputs.keys()):
+    for name in sorted(generated.keys() - result.outputs.keys() - expected.keys()):
         body, recorded = generated[name]
         if recorded == digest(body):
             result.remove.append(name)
@@ -528,8 +564,10 @@ def report(lines: list[Finding] | list[str], error: bool = False) -> None:
 
 
 def current(root: Path) -> Plan:
+    sources = read_sources(root)
+    separator, mark = read_config(root)
     includes = read_sources(root, required=False, folder=INCLUDES)
-    return plan(read_sources(root), read_separator(root), read_outputs(root), includes)
+    return plan(sources, separator, read_outputs(root), includes, mark)
 
 
 def build(root: Path, args: argparse.Namespace) -> int:
@@ -597,7 +635,7 @@ def destination(stem: str, separator: str) -> tuple[str, str] | None:
 
 def adopt(root: Path, args: argparse.Namespace) -> int:
     sources = read_sources(root, required=False)
-    separator = read_separator(root)
+    separator, mark = read_config(root)
     existing = read_outputs(root)
     workflows = {n: data for n, data in sorted(existing.items()) if n.endswith(EXTENSIONS)}
     flat = {n: data for n, data in workflows.items() if data is not None and parse(data) is None}
@@ -663,7 +701,7 @@ def adopt(root: Path, args: argparse.Namespace) -> int:
         adopted[moves[name]] = new.encode()
     remaining = {name: data for name, data in existing.items() if name not in flat}
     includes = read_sources(root, required=False, folder=INCLUDES)
-    result = plan(sources | adopted, separator, remaining, includes)
+    result = plan(sources | adopted, separator, remaining, includes, mark)
     problems += result.problems + [f for f in result.findings if EDITED in f.message]
     if problems:
         report([*map(str, problems), "wfdirs: nothing was changed"], error=True)
