@@ -8,6 +8,7 @@ Notable changes to this project. The format follows [Keep a Changelog](https://k
 
 - A GitHub Action that runs `wfdirs check` and shows each problem as an annotation on its file and line. It installs nothing, uses no other action and needs no token.
 - `wfdirs check --github` prints problems and warnings as GitHub annotations.
+- Include files: a line `# wfdirs: include FILE` inserts the lines of `.github/workflows-include/FILE` below it, at its indentation, so that workflows can share steps, jobs or settings. References in them are rewritten, and `check` reports every workflow that includes a changed file as out of date.
 
 ## [0.1.0]
 

@@ -79,6 +79,47 @@ The generated file says `uses: ./.github/workflows/shared--build.yml  # rewritte
 - References to `./.github/workflows/…` are kept, and must name a generated file or a hand-written one.
 - References to other repositories (`octo/repo/.github/workflows/build.yml@v1`), actions and Docker images are left alone. To call a workflow that another repository keeps with wfdirs, name its generated file.
 
+### Shared steps
+
+Steps that many workflows repeat, such as the checkout and the toolchain setup, can live in one file under `.github/workflows-include`, and a comment on a line of its own includes them:
+
+```yaml
+# .github/workflows-include/setup.yml
+- uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+  with:
+    persist-credentials: false
+- uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+```
+
+```yaml
+# .github/workflows-src/ci/test.yml
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      # wfdirs: include setup.yml
+      - run: uv run pytest
+```
+
+The generated file has the included lines below the comment, indented as the comment is, so it shows where they came from:
+
+```yaml
+    steps:
+      # wfdirs: include setup.yml
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - run: uv run pytest
+```
+
+- The path is relative to `.github/workflows-include`, which may have folders. A file that does not exist, or a path with `..`, stops the build.
+- The lines can be steps, jobs or anything else, at any depth: they take the comment's indentation and the source's line ending. References to reusable workflows in them are rewritten too. An included file cannot include another one.
+- After a change to an included file, `check` reports every workflow that includes it as out of date, and `build` writes them again.
+- The comment includes nothing inside a text value, such as a `run: |` script.
+
+Composite actions share steps too, but each one needs its own folder and `action.yml`, shows up in the log as one step, and cannot share jobs or settings. YAML anchors only work within one file.
+
 ### Check
 
 `wfdirs check` changes nothing. It exits with 1 when a generated file is missing, out of date with its source, edited by hand or left without a source; when two sources compile to one file, or to names that differ only in case or in how an accent is encoded, which are one file on macOS and Windows; when a source would replace a workflow that wfdirs did not generate; and when a reference cannot be resolved.
@@ -166,7 +207,7 @@ It may use `-`, `_` and `.`. The default, `--`, keeps names apart: with `-`, bot
 
 ## How it works
 
-1. wfdirs lists `.github/workflows-src` without following symbolic links. A link anywhere in it, a `.github`, `.github/workflows` or `.github/workflows-src` that is a link, and a file name with a control character are errors.
+1. wfdirs lists `.github/workflows-src` and `.github/workflows-include` without following symbolic links. A link in either of them, a link in place of `.github`, `.github/workflows` or either folder, and a file name with a control character are errors.
 2. Each source is read as UTF-8 and copied unchanged, except for the value of each `uses:` key that points into `./.github/workflows-src/`, which is replaced in place. Line endings and a byte order mark are kept, and the header uses the source's line ending. A file with a line break other than `\n` or `\r\n`, such as a lone carriage return, is refused: YAML would break the line there, and wfdirs would not.
 3. YAML is read line by line rather than parsed: the standard library has no YAML parser, and a parser would reformat the file. wfdirs follows enough YAML to know which lines are text: block scalars (`run: |`, `>-`), and quoted or plain values that go on over several lines. Text is never rewritten, even a line in a script that reads `uses: ./.github/workflows-src/…`.
 4. A generated file whose hash matches its header is wfdirs' own, and may be replaced or removed. One whose hash does not match was edited by hand. A file without the header belongs to someone else and is never touched. The hash leaves out line endings, so a checkout that converts them (`core.autocrlf`) is not mistaken for a hand edit.
@@ -199,7 +240,6 @@ The tests run offline, in temporary folders. The action's scripts run with bash 
 
 ## Roadmap
 
-- Include files for steps that several workflows share
 - Mark generated files so that pull request diffs collapse them
 
 ## License

@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 SOURCES = ".github/workflows-src"
+INCLUDES = ".github/workflows-include"
 OUTPUT = ".github/workflows"
 CONFIG = "wfdirs.toml"
 DEFAULT_SEPARATOR = "--"
@@ -37,6 +38,8 @@ VALUE = re.compile(
     r"""(?:[ \t]+#.*)?[ \t]*"""
 )
 BLOCK = re.compile(r"[|>](?:[1-9][-+]?|[-+][1-9]?)?(?:[ \t]+#.*)?[ \t]*")
+# A comment line that inserts the lines of a file in .github/workflows-include in its place.
+INCLUDE = re.compile(r"(?P<indent>[ ]*)# wfdirs: include (?P<path>\S(?:.*\S)?)[ \t]*")
 # A local source path where a value starts: after "key:", "- ", an anchor or a tag.
 SOURCE_VALUE = re.compile(
     r"""(?:^[ \t]*(?:-[ \t]+)*|:[ \t]+|[&!]\S*[ \t]+)["']?\./\.github/workflows-src/"""
@@ -103,9 +106,10 @@ def directory(root: Path, rel: str, create: bool = False) -> Path | None:
     return path
 
 
-def read_sources(root: Path, required: bool = True) -> dict[str, bytes]:
-    """Every workflow under .github/workflows-src, by its path relative to that folder."""
-    top = directory(root, SOURCES)
+def read_sources(root: Path, required: bool = True, folder: str = SOURCES) -> dict[str, bytes]:
+    """Every workflow under .github/workflows-src, or every file under `folder`, by its path
+    relative to that folder."""
+    top = directory(root, folder)
     if top is None:
         if required:
             raise Failure(f"there is no {SOURCES} folder; run `wfdirs adopt` to create one")
@@ -115,17 +119,17 @@ def read_sources(root: Path, required: bool = True) -> dict[str, bytes]:
         raise error
 
     found = {}
-    for folder, dirs, files in os.walk(top, onerror=refuse):
+    for walked, dirs, files in os.walk(top, onerror=refuse):
         dirs.sort()
-        prefix = Path(folder).relative_to(top).as_posix()
+        prefix = Path(walked).relative_to(top).as_posix()
         for name in dirs + sorted(files):
             rel = name if prefix == "." else f"{prefix}/{name}"
             if UNSAFE_NAME.search(name):
-                shown = f"{SOURCES}/{rel}".encode("unicode_escape").decode()
+                shown = f"{folder}/{rel}".encode("unicode_escape").decode()
                 raise Failure(f"{shown} has a control character in its name")
-            path = Path(folder, name)
+            path = Path(walked, name)
             if path.is_symlink():
-                raise Failure(f"{SOURCES}/{rel} is a symbolic link; wfdirs does not follow links")
+                raise Failure(f"{folder}/{rel} is a symbolic link; wfdirs does not follow links")
             if name in files and name.endswith(EXTENSIONS) and path.is_file():
                 found[rel] = read(path)
     return found
@@ -267,6 +271,7 @@ def looks_like_reference(line: str) -> bool:
 
 
 Resolve = Callable[[str], str | None]
+Include = Callable[[str], list[str]]
 EDITED = "edited by hand"
 ANNOTATIONS = 10  # GitHub shows 10 error and 10 warning annotations for each step
 IN_TEXT = "not rewritten: this looks like a reference, but is part of a text value"
@@ -274,12 +279,13 @@ NOT_A_KEY = "not rewritten: this looks like a reference, but not like a uses: ke
 
 
 def rewrite(
-    text: str, resolve: Resolve
+    text: str, resolve: Resolve, include: Include | None = None
 ) -> tuple[str, list[tuple[int, str]], list[tuple[int, str]]]:
     """Replace local references in `uses:` keys, and leave every other character as it is.
 
-    `resolve` returns the new reference, None to keep it, or raises Unresolved. Returns the new
-    text, and problems and warnings with their line numbers.
+    `resolve` returns the new reference, None to keep it, or raises Unresolved. `include` returns
+    the lines that an include comment inserts, or raises Unresolved. Returns the new text, and
+    problems and warnings with their line numbers.
     """
     lines = text.split("\n")
     problems: list[tuple[int, str]] = []
@@ -302,7 +308,18 @@ def rewrite(
                 warnings.append((number, IN_TEXT))
             continue
         if content.lstrip(" \t").startswith("#"):
-            continue  # a comment changes nothing, even one that names a source
+            if include and (directive := INCLUDE.fullmatch(content)):
+                try:
+                    inserted = include(directive["path"])
+                except Unresolved as exc:
+                    problems.append((number, str(exc)))
+                else:
+                    # Each line goes below the comment, indented as it is, with its line ending.
+                    ending, indent = line[len(content) :], directive["indent"]
+                    lines[number - 1] += "".join(
+                        f"\n{indent + text if text else ''}{ending}" for text in inserted
+                    )
+            continue  # a comment changes nothing else, even one that names a source
         match = USES.fullmatch(content)
         if match and match["value"].lstrip("\"'").startswith((LOCAL_SOURCE, LOCAL_OUTPUT)):
             value = VALUE.fullmatch(match["value"])
@@ -337,13 +354,13 @@ def decode(data: bytes, shown: str) -> str:
 
 
 def compile_workflow(
-    rel: str, data: bytes, resolve: Resolve
+    rel: str, data: bytes, resolve: Resolve, include: Include | None = None
 ) -> tuple[bytes, list[Finding], list[Finding]]:
     """The generated file for the source `rel`: a header, then the source with references
     rewritten. Returns it with problems and warnings."""
     text = decode(data, f"{SOURCES}/{rel}")
     bom = BOM if text.startswith(BOM) else ""
-    body, problems, warnings = rewrite(text.removeprefix(BOM), resolve)
+    body, problems, warnings = rewrite(text.removeprefix(BOM), resolve, include)
     first = body.find("\n")
     newline = "\r\n" if first > 0 and body[first - 1] == "\r" else "\n"
     header = (
@@ -369,8 +386,14 @@ class Plan:
     warnings: list[Finding] = field(default_factory=list)
 
 
-def plan(sources: dict[str, bytes], separator: str, existing: dict[str, bytes | None]) -> Plan:
-    """What `build` has to change so that .github/workflows matches the sources."""
+def plan(
+    sources: dict[str, bytes],
+    separator: str,
+    existing: dict[str, bytes | None],
+    includes: dict[str, bytes] | None = None,
+) -> Plan:
+    """What `build` has to change so that .github/workflows matches the sources and the files
+    they include."""
     result = Plan()
     generated: dict[str, tuple[bytes, str | None]] = {}
     for name, data in existing.items():
@@ -414,8 +437,31 @@ def plan(sources: dict[str, bytes], separator: str, existing: dict[str, bytes | 
             raise Unresolved(f"{path} does not exist and is not generated from a source")
         raise Unresolved(f"{path} has no source file")
 
+    included: dict[str, list[str]] = {}
+
+    def nested(path: str) -> list[str]:
+        raise Unresolved("an included file cannot include another one")
+
+    def include(path: str) -> list[str]:
+        if path in included:
+            return included[path]
+        if path not in (includes or {}):
+            if ".." in path.split("/"):
+                raise Unresolved(f"{path} points outside {INCLUDES}")
+            raise Unresolved(f"{INCLUDES}/{path} does not exist")
+        where = f"{INCLUDES}/{path}"
+        text = decode((includes or {})[path], where).removeprefix(BOM)
+        body, problems, warnings = rewrite(text, resolve, nested)
+        result.problems += [Finding(where, message, number) for number, message in problems]
+        result.warnings += [Finding(where, message, number) for number, message in warnings]
+        lines = body.split("\n")
+        if lines[-1] == "":  # after the file's last line ending
+            lines.pop()
+        included[path] = [line.removesuffix("\r") for line in lines]
+        return included[path]
+
     for name, rel in sorted(result.outputs.items()):
-        content, problems, warnings = compile_workflow(rel, sources[rel], resolve)
+        content, problems, warnings = compile_workflow(rel, sources[rel], resolve, include)
         result.problems += problems
         result.warnings += warnings
         if clash := handwritten.get(same_file(name)):
@@ -481,8 +527,13 @@ def report(lines: list[Finding] | list[str], error: bool = False) -> None:
         print(line, file=sys.stderr if error else sys.stdout)
 
 
+def current(root: Path) -> Plan:
+    includes = read_sources(root, required=False, folder=INCLUDES)
+    return plan(read_sources(root), read_separator(root), read_outputs(root), includes)
+
+
 def build(root: Path, args: argparse.Namespace) -> int:
-    result = plan(read_sources(root), read_separator(root), read_outputs(root))
+    result = current(root)
     report([f"warning: {w}" for w in result.warnings], error=True)
     if result.problems:
         report([*map(str, result.problems), "wfdirs: nothing was written"], error=True)
@@ -521,7 +572,7 @@ def annotations(kind: str, findings: list[Finding], root: Path) -> list[str]:
 
 
 def check(root: Path, args: argparse.Namespace) -> int:
-    result = plan(read_sources(root), read_separator(root), read_outputs(root))
+    result = current(root)
     found = result.problems + result.findings
     if args.github:  # workflow commands are read from standard output
         report(annotations("warning", result.warnings, root))
@@ -611,7 +662,8 @@ def adopt(root: Path, args: argparse.Namespace) -> int:
         rewritten += sum(a != b for a, b in zip(new.split("\n"), text.split("\n"), strict=True))
         adopted[moves[name]] = new.encode()
     remaining = {name: data for name, data in existing.items() if name not in flat}
-    result = plan(sources | adopted, separator, remaining)
+    includes = read_sources(root, required=False, folder=INCLUDES)
+    result = plan(sources | adopted, separator, remaining, includes)
     problems += result.problems + [f for f in result.findings if EDITED in f.message]
     if problems:
         report([*map(str, problems), "wfdirs: nothing was changed"], error=True)
