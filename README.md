@@ -27,6 +27,7 @@ uv tool install git+https://github.com/isumitjha/wfdirs
     shared/
       build.yml
   workflows/            generated: commit them, never edit them
+    .gitattributes
     ci.yml
     deploy--api.yml
     deploy--web.yml
@@ -39,6 +40,7 @@ wrote .github/workflows/ci.yml
 wrote .github/workflows/deploy--api.yml
 wrote .github/workflows/deploy--web.yml
 wrote .github/workflows/shared--build.yml
+wrote .github/workflows/.gitattributes
 $ wfdirs check
 wfdirs: 4 workflows up to date
 ```
@@ -195,15 +197,29 @@ Dry run: nothing was changed. Run wfdirs adopt --write to move the files.
 
 A workflow's file name is how GitHub and other tools find it: a renamed workflow starts a new run history in the Actions tab, and status badges, `gh workflow run deploy-api.yml` and callers in other repositories need the new name. To keep every name, set the separator to `-` before you adopt: `deploy/api.yml` then compiles back to `deploy-api.yml`.
 
-### Separator
+### Pull request diffs
 
-The separator goes in `.github/workflows-src/wfdirs.toml`, where `build`, `check` and the hook all read it:
+`build` also writes `.github/workflows/.gitattributes`, which marks each generated workflow as `linguist-generated`:
+
+```text
+/deploy--api.yml linguist-generated
+```
+
+GitHub then collapses the generated files in pull request diffs, so reviewers read the sources, and leaves them out of the repository's language statistics. `check` makes sure the generated files match their sources, so nothing hides in the collapsed diff. Like the workflows, the file has a header and a hash: `build` keeps it up to date and does not overwrite a hand edit. A `.gitattributes` there that wfdirs did not write is left alone with a warning; put attributes of your own in the repository's top `.gitattributes`.
+
+### Settings
+
+Settings go in `.github/workflows-src/wfdirs.toml`, where `build`, `check` and the hook all read them:
 
 ```toml
 separator = "-"
+mark_generated = false
 ```
 
-It may use `-`, `_` and `.`. The default, `--`, keeps names apart: with `-`, both `deploy/api.yml` and a top-level `deploy-api.yml` compile to `deploy-api.yml`, which `check` reports as a collision.
+| Setting | Default | Meaning |
+| ------- | ------- | ------- |
+| `separator` | `--` | Joins folder and file names. It may use `-`, `_` and `.`. The default keeps names apart: with `-`, both `deploy/api.yml` and a top-level `deploy-api.yml` compile to `deploy-api.yml`, which `check` reports as a collision |
+| `mark_generated` | `true` | Whether `build` writes `.github/workflows/.gitattributes`; with `false`, it removes the one it wrote |
 
 ## How it works
 
@@ -217,7 +233,7 @@ It may use `-`, `_` and `.`. The default, `--`, keeps names apart: with `-`, bot
 
 - A reference is rewritten when `uses:` and its value are on one line, plain or in quotes without escapes. One written any other way, such as with the value on the next line, in a `{ … }` mapping, or through an anchor and an alias, is left as it is with a warning, as is a line in a script that looks like a reference.
 - The Actions tab lists a workflow by its `name:`, or by its file name when it has none, so give each workflow a `name:`.
-- Generated files show up in pull requests next to their sources, which doubles the YAML to read. Review the source; `check` in CI makes sure the generated file matches it.
+- GitHub collapses the generated files in pull request diffs but still lists them, and other tools may show them in full.
 - To stop using wfdirs, delete the two header lines from each generated file and remove `.github/workflows-src`.
 
 ## Exit codes
@@ -237,10 +253,6 @@ uv run pytest
 ```
 
 The tests run offline, in temporary folders. The action's scripts run with bash against a stand-in runner environment, and the `Action` workflow runs the action itself on Linux and macOS. See [CONTRIBUTING.md](CONTRIBUTING.md) and [CHANGELOG.md](CHANGELOG.md).
-
-## Roadmap
-
-- Mark generated files so that pull request diffs collapse them
 
 ## License
 

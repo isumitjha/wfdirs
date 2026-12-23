@@ -1,5 +1,7 @@
 import os
 import re
+import shutil
+import subprocess
 import tomllib
 from importlib.metadata import version
 from pathlib import Path
@@ -74,11 +76,17 @@ def test_nested_folders_compile_to_flat_names(repo, capsys):
     put(repo, f"{SRC}/README.md", "not a workflow\n")
     code, out, _ = wfdirs(capsys, "build")
     assert code == 0
-    assert sorted(os.listdir(repo / OUT)) == ["ci.yml", "deploy--api.yml", "deploy--prod--web.yaml"]
+    assert sorted(os.listdir(repo / OUT)) == [
+        ".gitattributes",
+        "ci.yml",
+        "deploy--api.yml",
+        "deploy--prod--web.yaml",
+    ]
     assert out.splitlines() == [
         f"wrote {OUT}/ci.yml",
         f"wrote {OUT}/deploy--api.yml",
         f"wrote {OUT}/deploy--prod--web.yaml",
+        f"wrote {OUT}/.gitattributes",
     ]
     header = (repo / OUT / "deploy--prod--web.yaml").read_text().splitlines()[:2]
     assert header[0] == (
@@ -142,7 +150,8 @@ def test_check_reports_drift_and_changes_nothing(repo, capsys):
     assert code == 1
     assert out.splitlines() == [
         f"{OUT}/deploy--api.yml: missing; run wfdirs build",
-        "wfdirs: 1 problem found",
+        f"{OUT}/.gitattributes: missing; run wfdirs build",
+        "wfdirs: 2 problems found",
     ]
     assert not (repo / OUT).exists()
     wfdirs(capsys, "build")
@@ -202,8 +211,8 @@ def test_orphans_are_reported_and_removed(repo, capsys):
     assert code == 1
     assert f"{OUT}/old--job.yml: its source is gone; run wfdirs build to remove it" in out
     code, out, _ = wfdirs(capsys, "build")
-    assert (code, out) == (0, f"removed {OUT}/old--job.yml\n")
-    assert sorted(os.listdir(repo / OUT)) == ["new--job.yml"]
+    assert (code, out) == (0, f"removed {OUT}/old--job.yml\nwrote {OUT}/.gitattributes\n")
+    assert sorted(os.listdir(repo / OUT)) == [".gitattributes", "new--job.yml"]
 
 
 def test_an_edited_orphan_is_only_removed_with_force(repo, capsys):
@@ -300,7 +309,7 @@ def test_renaming_a_folder_by_case_leaves_one_file(repo, capsys):
     wfdirs(capsys, "build")
     (repo / SRC / "Deploy").rename(repo / SRC / "deploy")
     assert wfdirs(capsys, "build")[0] == 0
-    assert os.listdir(repo / OUT) == ["deploy--api.yml"]
+    assert sorted(os.listdir(repo / OUT)) == [".gitattributes", "deploy--api.yml"]
     assert wfdirs(capsys, "check")[0] == 0
 
 
@@ -482,7 +491,10 @@ def test_a_script_that_names_a_source_gets_no_warning(repo, capsys):
         "      - run: ls ./.github/workflows-src/\n"
     )
     put(repo, f"{SRC}/list.yml", source)
-    assert wfdirs(capsys, "build")[1:] == (f"wrote {OUT}/list.yml\n", "")
+    assert wfdirs(capsys, "build")[1:] == (
+        f"wrote {OUT}/list.yml\nwrote {OUT}/.gitattributes\n",
+        "",
+    )
 
 
 def test_a_reference_wfdirs_cannot_read_gets_a_warning(repo, capsys):
@@ -642,7 +654,7 @@ def test_the_separator_can_be_configured(repo, capsys):
     put(repo, f"{SRC}/wfdirs.toml", 'separator = "-"\n')
     put(repo, f"{SRC}/deploy/api.yml", "on: push\n")
     assert wfdirs(capsys, "build")[0] == 0
-    assert os.listdir(repo / OUT) == ["deploy-api.yml"]
+    assert sorted(os.listdir(repo / OUT)) == [".gitattributes", "deploy-api.yml"]
 
 
 @pytest.mark.parametrize(
@@ -710,6 +722,7 @@ def test_adopt_write_moves_rewrites_and_builds(tmp_path, capsys, monkeypatch):
         "release.yml": b"jobs:\n  web:\n    uses: ./.github/workflows-src/deploy/web.yml\n",
     }
     assert sorted(os.listdir(tmp_path / OUT)) == [
+        ".gitattributes",
         "codeql-analysis.yml",
         "deploy--api.yml",
         "deploy--web.yml",
@@ -733,7 +746,7 @@ def test_adopt_with_a_dash_separator_keeps_every_name(repo, capsys):
     code, out, _ = wfdirs(capsys, "adopt", "--write")
     assert code == 0
     assert "Renamed" not in out
-    assert sorted(os.listdir(repo / OUT)) == sorted(FLAT)
+    assert sorted(os.listdir(repo / OUT)) == sorted([*FLAT, ".gitattributes"])
     assert body(repo / OUT / "release.yml") == FLAT["release.yml"].encode()
     assert wfdirs(capsys, "check")[0] == 0
 
@@ -846,11 +859,12 @@ def test_check_for_github_annotates_escaped_and_up_to_the_limit(repo, capsys):
     assert errors[0] == (
         f"::error file={OUT}/a%2Cb%25c%3Ad.yml,title=wfdirs::missing; run wfdirs build"
     )
-    assert lines[-4:] == [
+    assert lines[-5:] == [
         f"{OUT}/w09.yml: missing; run wfdirs build",
         f"{OUT}/w10.yml: missing; run wfdirs build",
         f"{OUT}/x.yml: missing; run wfdirs build",
-        "wfdirs: 13 problems found",
+        f"{OUT}/.gitattributes: missing; run wfdirs build",
+        "wfdirs: 14 problems found",
     ]
 
 
@@ -972,3 +986,84 @@ def test_a_symlink_among_the_includes_is_refused(repo, capsys, tmp_path_factory)
     code, _, err = wfdirs(capsys, "build")
     assert code == 2
     assert f"{INC}/setup.yml is a symbolic link" in err
+
+
+GIT = shutil.which("git") or ""
+
+
+@pytest.mark.skipif(not GIT, reason="needs git")
+def test_generated_workflows_are_marked_for_git_and_github(repo, capsys):
+    for name in ("deploy/api.yml", "my folder/build it.yml", "odd/a*b[1].yml"):
+        put(repo, f"{SRC}/{name}", "on: push\n")
+    manual = put(repo, f"{OUT}/manual.yml", "on: push\n")
+    put(repo, f"{OUT}/deploy--api.yml.bak", "")
+    assert wfdirs(capsys, "build")[0] == 0
+    generated = ["deploy--api.yml", "my folder--build it.yml", "odd--a*b[1].yml"]
+    others = [manual.name, "deploy--api.yml.bak", "my folder--build-it.yml", "odd--axb1.yml"]
+    subprocess.run([GIT, "init", "-q"], cwd=repo, check=True, timeout=30)
+    result = subprocess.run(
+        [
+            GIT,
+            "check-attr",
+            "linguist-generated",
+            "--",
+            *(f"{OUT}/{n}" for n in generated + others),
+        ],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
+    )
+    states = [line.rsplit(": ", 1)[1] for line in result.stdout.splitlines()]
+    assert states == ["set"] * len(generated) + ["unspecified"] * len(others)
+
+
+def test_marking_can_be_turned_off(repo, capsys):
+    put(repo, f"{SRC}/a.yml", "on: push\n")
+    wfdirs(capsys, "build")
+    assert (repo / OUT / ".gitattributes").is_file()
+    put(repo, f"{SRC}/wfdirs.toml", "mark_generated = false\n")
+    code, out, _ = wfdirs(capsys, "check")
+    assert code == 1
+    assert f"{OUT}/.gitattributes: its source is gone; run wfdirs build to remove it" in out
+    assert wfdirs(capsys, "build")[:2] == (0, f"removed {OUT}/.gitattributes\n")
+    assert os.listdir(repo / OUT) == ["a.yml"]
+
+
+def test_no_workflows_no_attributes(repo, capsys):
+    put(repo, f"{SRC}/a.yml", "on: push\n")
+    wfdirs(capsys, "build")
+    (repo / SRC / "a.yml").unlink()
+    assert wfdirs(capsys, "build")[0] == 0
+    assert os.listdir(repo / OUT) == []
+
+
+def test_a_hand_written_attributes_file_is_left_alone(repo, capsys):
+    mine = put(repo, f"{OUT}/.gitattributes", "*.yml text eol=lf\n")
+    put(repo, f"{SRC}/a.yml", "on: push\n")
+    code, _, err = wfdirs(capsys, "build")
+    assert code == 0
+    assert f"{OUT}/.gitattributes: was not generated by wfdirs, so the generated workflows" in err
+    assert mine.read_text() == "*.yml text eol=lf\n"
+    assert wfdirs(capsys, "check")[0] == 0
+
+
+def test_a_hand_edit_to_the_attributes_file_is_kept(repo, capsys):
+    put(repo, f"{SRC}/a.yml", "on: push\n")
+    wfdirs(capsys, "build")
+    marks = repo / OUT / ".gitattributes"
+    marks.write_bytes(marks.read_bytes() + b"*.md linguist-documentation\n")
+    code, out, _ = wfdirs(capsys, "check")
+    assert code == 1
+    assert f"{OUT}/.gitattributes: edited by hand" in out
+    assert wfdirs(capsys, "build")[0] == 2
+    assert marks.read_bytes().endswith(b"*.md linguist-documentation\n")
+
+
+def test_mark_generated_must_be_true_or_false(repo, capsys):
+    put(repo, f"{SRC}/wfdirs.toml", 'mark_generated = "no"\n')
+    put(repo, f"{SRC}/a.yml", "on: push\n")
+    code, _, err = wfdirs(capsys, "build")
+    assert code == 2
+    assert "mark_generated must be true or false" in err
